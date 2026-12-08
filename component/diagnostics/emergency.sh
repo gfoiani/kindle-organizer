@@ -1,5 +1,5 @@
 #!/bin/sh
-# Kindle Organizer diagnostic v3 (read-only). Bootstrap first: busybox sh reads
+# Kindle Organizer diagnostic v4 (read-only). Bootstrap first: busybox sh reads
 # a script while running it, and once /mnt/us/emergency.sh is deleted nothing
 # after the rm runs. So copy to /tmp, delete, and carry on from the copy.
 SELF=/mnt/us/emergency.sh
@@ -34,6 +34,9 @@ fi
 #   - does not wait on driveModeState (its format is one of the unknowns): the
 #     USB part records to /tmp and copies to /mnt/us only once /mnt/us is
 #     mounted read-write on the device again, with a fixed upper bound.
+# v3 ran its snapshot (driveModeState read a bare 0 with the cable out) but
+# never its USB part: it did not recognise /mnt/us as fuse.fsp. v4 matches a
+# dotted type and, before copying the USB part out, also wants driveModeState 0.
 #
 # Use: copy this file to the root of the Kindle's USB drive as emergency.sh,
 # eject, restart the Kindle. Within 10 minutes of the restart, plug the cable in
@@ -78,7 +81,7 @@ section() {
 sh_section() { section "$1" sh -c "$2"; }
 
 snapshot() {
-  echo "Kindle Organizer diagnostics v3" > "$REPORT"
+  echo "Kindle Organizer diagnostics v4" > "$REPORT"
   sync
   section "date (UTC)" date -u
   section "uname" uname -a
@@ -107,9 +110,13 @@ snapshot() {
   sync
 }
 
-# /mnt/us is mounted read-write on the device, i.e. not exported over USB.
+# /mnt/us is mounted read-write on the device and not exported over USB. On FW
+# 5.18.3 /mnt/us is fsp over /mnt/base-us, and whether it stays mounted during
+# an export is unverified, so drive mode must also read a plain 0 (as kosync's
+# deviceReady requires).
 us_is_mine() {
-  grep -qE ' /mnt/us [a-z0-9.]+ rw' /proc/mounts
+  grep -qE ' /mnt/us [a-z0-9.]+ rw' /proc/mounts &&
+    [ "$(lipc-get-prop com.lab126.volumd driveModeState 2>/dev/null)" = 0 ]
 }
 
 watch_events() {
