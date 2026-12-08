@@ -81,6 +81,8 @@ install_sync() {
   written=$?
   mntroot ro
   [ "$written" -eq 0 ] || fail "cannot write $JOB"
+  # The job file is new: a start before upstart has read it is "Unknown job".
+  initctl reload-configuration
   start kindle-organizer || fail "cannot start the sync"
   echo "OK"
 }
