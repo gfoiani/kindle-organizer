@@ -115,7 +115,18 @@ describe('installerScript', () => {
     expect(script).toContain('mntroot ro')
   })
 
-  test('reports how it went in install.log: OK, or FAILED with the step', () => {
+  test('has upstart reread its jobs before starting the new one', () => {
+    // The job file was written a moment ago: started before upstart has read
+    // it, `start` fails with "Unknown job" and the install would log FAILED.
+    const lines = commands(installerScript())
+    const reload = lines.findIndex((line) => line.startsWith('initctl reload-configuration'))
+    const start = lines.findIndex((line) => line.startsWith('start kindle-organizer'))
+
+    expect(reload).toBeGreaterThan(lines.indexOf('write_job'))
+    expect(reload).toBeLessThan(start)
+  })
+
+    test('reports how it went in install.log: OK, or FAILED with the step', () => {
     const script = installerScript()
 
     expect(script).toContain('/mnt/us/kindle-organizer/install.log')
