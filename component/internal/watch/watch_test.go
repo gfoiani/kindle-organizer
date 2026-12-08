@@ -11,6 +11,7 @@ import (
 type script struct {
 	readings []bool
 	readErr  error
+	events   []Event
 	waits    int
 	waitErr  error
 	syncs    int
@@ -21,9 +22,14 @@ type script struct {
 
 func (s *script) watcher(cancel context.CancelFunc) Watcher {
 	return Watcher{
-		WaitForChange: func(context.Context) error {
+		WaitForChange: func(context.Context) (Event, error) {
 			s.waits++
-			return s.waitErr
+			if len(s.events) == 0 {
+				return NoEvent, s.waitErr
+			}
+			event := s.events[0]
+			s.events = s.events[1:]
+			return event, s.waitErr
 		},
 		InDriveMode: func(context.Context) (bool, error) {
 			if len(s.readings) == 0 {
@@ -72,6 +78,53 @@ func TestSyncsWhenTheKindleLeavesUSBDriveMode(t *testing.T) {
 	}
 	if count(s.sleeps, 5*time.Second) != 1 {
 		t.Errorf("sleeps = %v: the unplug sync waits Settle first", s.sleeps)
+	}
+}
+
+func TestSyncsOnAnUnplugEventEvenWhenThePlugInWasMissed(t *testing.T) {
+	// The plug-in came while a sync was running, so the loop never read drive
+	// mode 1; the unplug event alone must still bring a sync.
+	s := &script{readings: []bool{false, false}, events: []Event{Unplugged}}
+
+	_ = run(s)
+
+	if s.syncs != 2 {
+		t.Errorf("%d syncs, want start-up + one after the unplug event", s.syncs)
+	}
+	if count(s.sleeps, 5*time.Second) != 1 {
+		t.Errorf("sleeps = %v: the unplug sync waits Settle first", s.sleeps)
+	}
+}
+
+func TestSyncsWhenAPlugInEventFindsTheKindleAlreadyUnplugged(t *testing.T) {
+	// Plugged in and out within MinInterval: the unplug event fell between two waits.
+	s := &script{readings: []bool{false, false}, events: []Event{PluggedIn}}
+
+	_ = run(s)
+
+	if s.syncs != 2 {
+		t.Errorf("%d syncs, want start-up + one: the volume moved and is the device's again", s.syncs)
+	}
+}
+
+func TestAnEventDoesNotSyncWhileTheKindleIsInDriveMode(t *testing.T) {
+	// Unplugged and plugged straight back in: /mnt/us is the computer's again.
+	s := &script{readings: []bool{false, true}, events: []Event{Unplugged}}
+
+	_ = run(s)
+
+	if s.syncs != 1 {
+		t.Errorf("%d syncs, want only the start-up one", s.syncs)
+	}
+}
+
+func TestATimeoutWithNoEventDoesNotSync(t *testing.T) {
+	s := &script{readings: []bool{false, false, false}}
+
+	_ = run(s)
+
+	if s.syncs != 1 {
+		t.Errorf("%d syncs, want only the start-up one", s.syncs)
 	}
 }
 

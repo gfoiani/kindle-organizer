@@ -17,7 +17,7 @@ const ErrorBackoff = time.Minute
 
 type Watcher struct {
 	// WaitForChange blocks until a USB event or a timeout (both are a nil return).
-	WaitForChange func(ctx context.Context) error
+	WaitForChange func(ctx context.Context) (Event, error)
 	InDriveMode   func(ctx context.Context) (bool, error)
 	Sync          func(ctx context.Context) error
 	Sleep         func(time.Duration)
@@ -40,7 +40,7 @@ func (w Watcher) Loop(ctx context.Context) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := w.WaitForChange(ctx); err != nil {
+		if _, err := w.WaitForChange(ctx); err != nil {
 			w.Log("waiting for a USB event: %v", err)
 			w.Sleep(ErrorBackoff)
 		} else {
