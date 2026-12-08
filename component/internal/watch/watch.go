@@ -5,6 +5,9 @@
 // It blocks on the firmware's event tool rather than polling, so an idle
 // Kindle does no work; WaitForChange must also return after a long timeout,
 // which makes the drive-mode check a slow fallback if an event is missed.
+// Events are not queued between two waits (a sync can take minutes), so a
+// cable event of either kind followed by drive mode 0 is enough to sync: the
+// volume has moved, and it is the device's now.
 package watch
 
 import (
@@ -16,7 +19,7 @@ import (
 const ErrorBackoff = time.Minute
 
 type Watcher struct {
-	// WaitForChange blocks until a USB event or a timeout (both are a nil return).
+	// WaitForChange blocks until a cable event or a timeout (NoEvent); both are a nil error.
 	WaitForChange func(ctx context.Context) (Event, error)
 	InDriveMode   func(ctx context.Context) (bool, error)
 	Sync          func(ctx context.Context) error
@@ -40,7 +43,8 @@ func (w Watcher) Loop(ctx context.Context) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if _, err := w.WaitForChange(ctx); err != nil {
+		event, err := w.WaitForChange(ctx)
+		if err != nil {
 			w.Log("waiting for a USB event: %v", err)
 			w.Sleep(ErrorBackoff)
 		} else {
@@ -50,7 +54,7 @@ func (w Watcher) Loop(ctx context.Context) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if wasInDriveMode && !inDriveMode {
+		if (wasInDriveMode || event != NoEvent) && !inDriveMode {
 			w.Sleep(w.Settle)
 			w.sync(ctx)
 		}

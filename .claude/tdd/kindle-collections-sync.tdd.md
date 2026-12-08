@@ -132,25 +132,24 @@ Source: the design spec plus the user's choice of Go. Verified command shapes fo
 | G5 | `/change`: deletes first, each insert with its members in the same request, at most BatchSize per request, AuthToken spelled exactly, 503 retried with growing waits, any other failure or `{"ok":false}` stops, nothing is sent without a token or for an empty plan | `catalog_test.go` | PASS |
 | G6 | Writes are temp + fsync + rename; a failed write leaves the previous file; desired.json is capped at 32 MiB; the device id is created once and kept | `devicefs_test.go` | PASS |
 | G7 | A run exports first (even when desired.json is bad); `hold` or no desired.json changes nothing; waits a bounded time for indexing; partial with pendingBooks; `appliedDesired` only when the plan went through | `syncrun_test.go` | PASS |
-| G8 | Sync at start only outside USB drive mode, then whenever drive mode ends; a failed event wait backs off; a failed sync never stops the loop | `watch_test.go` | PASS |
+| G8 | Sync at start only outside USB drive mode, then whenever drive mode ends or a cable event (volumd `userstoreUnAvailable` / `userstoreAvailable`) is followed by drive mode 0; a failed event wait backs off; a failed sync never stops the loop | `watch_test.go`, `events_test.go`, `cmd/kosync/main_test.go` | PASS |
 | G9 | The app's desired.* and the component's status/export agree byte for byte | `fixtures_test.go` + `test/kindleSyncContract.test.ts` | PASS |
 
 Commands: `yarn test:component` (go vet + go test -cover), `yarn build:component`. App suite after this session: 684 passed, type-check clean.
 
-Not verified, needs the Kindle:
-- the `com.lab126.hal` event names (`usbPlugIn` / `usbPlugOut`). With a wrong name each wait ends at its 15-minute timeout, so the sync still runs, late;
-- the output of `lipc-get-prop … driveModeState`;
-- whether the catalog service accepts the insert shape on FW 5.18.3 and what its reply looks like;
-- whether the device's sqlite3 accepts `-init`, `-noheader` and `-list`;
-- which columns cc.db really has.
+Verified on the KT5 (FW 5.18.3) by diagnostic v4, 2026-12-08:
+- `com.lab126.hal` never sends `usbPlugIn` / `usbPlugOut` (it sends `usbConfigured` / `usbUnconfigured "safe"`). Waiting on them was worse than late: a plug and unplug inside one 15-minute timeout read "not in drive mode" on both sides and **never synced**. Fixed below;
+- `lipc-get-prop com.lab126.volumd driveModeState` prints a bare integer: 0 with the cable out, 1 while exported (volumd's `driveModeStateChanged` also passes through 2 on the way in and 3 on the way out);
+- `/mnt/us` is `fuse.fsp` and stays mounted read-write during the export, so only driveModeState tells; `deviceReady` checks both;
+- the device's sqlite3 (3.47.0) accepts `-init /dev/null -batch -noheader -list -separator '|' -readonly` with `hex()`;
+- cc.db's `Entries` and `Collections` columns (listed in the report).
 
-The diagnostic script records each of these.
+Still needs the Kindle: whether the catalog service accepts the insert shape and what its reply looks like (the diagnostic is read-only).
 
 Review findings left open, by choice:
 - **A 200 reply without `"ok"`** counts as success, as in ccsync, which never reads the body. Requiring `ok:true` before the reply is seen on the device could fail every sync.
 - **collectionCount after a partial failure.** If member updates land but the counts batch fails, the next run sees no membership change and never fixes the counts. The fix needs the stored count column, which the diagnostic will show.
 - **"App-owned" is any listed format under documents/.** A book the app does not list (hidden folder, too deep) would be dropped from a collection. The fix would be to add the app's book list to desired.json, a contract change for later.
-- **Plugging in and out within one sync** is noticed only at the next unplug.
 - **The index wait** (up to 2 minutes) repeats on every unplug while a desired book never appears.
 - **Low items:** no directory fsync after rename; `ToLower` instead of full case folding; the log is rotated non-atomically; a failed device-id write leaves no status.
 
@@ -197,3 +196,19 @@ The installer had the same flaw.
 | I3 | Run as jb.sh runs it (sandboxed paths), emergency.sh is deleted, the copy reaches the install, logs `FAILED: <step>` and removes itself | `…: run as jb.sh runs it…` | PASS (first run exposed `fail()` exiting before the cleanup; install now runs in a subshell) |
 
 `npx vitest run`: 61 files, 709 tests passed; `yarn type-check` clean; install.ts 92% statements.
+
+## USB events from the device (2026-12-08)
+
+Source: diagnostic v4 report (two plug/unplug cycles). On every plug-in volumd sent `userstoreIsLikelyToUnMount`, `driveModeStateChanged 2`, `driveModeStateChanged 1`, `userstoreUnAvailable`; on every unplug `driveModeStateChanged 3`, `driveModeStateChanged 0`, `userstoreAvailable`, `userstoreNotUnMountingNevermind`.
+
+| # | What is guaranteed | Test | Result |
+|---|--------------------|------|--------|
+| U1 | kosync waits on `com.lab126.volumd` for `userstoreUnAvailable,userstoreAvailable`, the events the device sends | `events_test.go:TestTheEventsWaitedForAreTheOnesTheKindleSends` | PASS |
+| U2 | The device's `lipc-wait-event -m` lines parse: `userstoreUnAvailable ` → PluggedIn, `userstoreAvailable ` → Unplugged, everything else (incl. hal's `usbUnconfigured "safe"`) → NoEvent | `events_test.go:TestParseEventReadsTheLinesTheKindlePrints`, `TestFirstEvent*` | PASS |
+| U3 | An unplug event syncs even when the plug-in was missed (it came during a sync) | `watch_test.go:TestSyncsOnAnUnplugEventEvenWhenThePlugInWasMissed` | PASS |
+| U4 | A plug-in event that finds drive mode already 0 syncs (the unplug fell between two waits) | `watch_test.go:TestSyncsWhenAPlugInEventFindsTheKindleAlreadyUnplugged` | PASS |
+| U5 | No sync while drive mode is back on, and none on a bare timeout | `watch_test.go:TestAnEventDoesNotSyncWhileTheKindleIsInDriveMode`, `TestATimeoutWithNoEventDoesNotSync` | PASS |
+| U6 | `waitForUSBEvent` calls `lipc-wait-event -m com.lab126.volumd userstoreUnAvailable,userstoreAvailable`, stops the `-m` process at the first cable event, reports a tool that exits without one as an error (so the loop backs off), and ends quietly on shutdown | `cmd/kosync/main_test.go` (fake tool on PATH) | PASS |
+
+RED (`go test ./internal/watch/`, commit d689871, events.go stubs only): 5 failures — ParseEvent, EventSource/EventNames, FirstEvent, `1 syncs, want start-up + one after the unplug event`, `1 syncs, want start-up + one: the volume moved and is the device's again`.
+GREEN: `yarn test:component` all packages ok; watch 97.4%, cmd/kosync 14.2% (only the event wait is testable off the device); `GOOS=linux GOARCH=arm GOARM=7 go build ./cmd/kosync` builds. U6 was written right after the implementation, not before it.

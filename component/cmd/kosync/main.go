@@ -56,14 +56,10 @@ const (
 	readyInterval = 5 * time.Second
 	// childTimeout bounds sqlite3 and lipc-get-prop, so a hung tool cannot stall the loop.
 	childTimeout = 2 * time.Minute
-	// usbMount is the USB partition; while it is exported over USB it is not mounted here.
+	// usbMount is the USB partition. On FW 5.18.3 it is fuse.fsp and stays
+	// mounted read-write while exported over USB: only driveModeState tells.
 	usbMount = "/mnt/us"
 )
-
-// usbEvents are the com.lab126.hal events that announce a cable change.
-// TO VERIFY on the device (diagnostics/emergency.sh records them): with a
-// wrong name every wait ends at eventTimeout, so the sync still happens, late.
-var usbEvents = []string{"usbPlugIn", "usbPlugOut"}
 
 const usage = "usage: kosync watch|run|version"
 
@@ -147,18 +143,35 @@ func syncOnce(ctx context.Context) error {
 }
 
 // waitForUSBEvent blocks on lipc-wait-event until a cable event, eventTimeout
-// or shutdown; the last two are a normal return, not an error.
-func waitForUSBEvent(ctx context.Context) error {
+// or shutdown; the last two are NoEvent, not an error. It runs with -m, the
+// mode whose output was recorded on the device, and stops it after the first
+// cable event.
+func waitForUSBEvent(ctx context.Context) (watch.Event, error) {
 	waitCtx, cancel := context.WithTimeout(ctx, eventTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(waitCtx, "lipc-wait-event", "com.lab126.hal", strings.Join(usbEvents, ","))
+	cmd := exec.CommandContext(waitCtx, "lipc-wait-event", "-m", watch.EventSource, strings.Join(watch.EventNames, ","))
 	cmd.WaitDelay = 5 * time.Second
 	killWithParent(cmd)
-	err := cmd.Run()
-	if waitCtx.Err() != nil {
-		return nil
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		return watch.NoEvent, err
 	}
-	return err
+	if err := cmd.Start(); err != nil {
+		return watch.NoEvent, err
+	}
+	event, readErr := watch.FirstEvent(out)
+	ended := waitCtx.Err() != nil
+	cancel()
+	waitErr := cmd.Wait()
+	switch {
+	case event != watch.NoEvent, ended:
+		return event, nil
+	case readErr != nil:
+		return watch.NoEvent, readErr
+	default:
+		// It exited on its own, without a cable event: an error, so the loop backs off.
+		return watch.NoEvent, fmt.Errorf("lipc-wait-event ended without an event: %v", waitErr)
+	}
 }
 
 // withTimeout bounds every call of run by childTimeout.
